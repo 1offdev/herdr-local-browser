@@ -1,0 +1,19 @@
+{
+  "name": "herdr-local-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open and annotate local and remote dev servers beside their Herdr agents.",
+  "license": "0BSD",
+  "bin": {
+    "herdr-local-browser": "./install.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "install.mjs",
+    "mods/local-browser/",
+    "RECIPE.md",
+    "preview.png"
+  ]
+}

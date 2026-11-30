@@ -1,0 +1,6 @@
+.DS_Store
+/dist/
+/mods/local-browser/.installed-files.json
+/mods/local-browser/herdr.d.ts
+/mods/local-browser/gpui-kit.d.ts
+/mods/local-browser/jsconfig.json
