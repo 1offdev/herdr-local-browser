@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 const execute = promisify(execFile);
 const builtInAgents = new Set('claude codex copilot cursor devin docker-agent droid gemini kiro opencode shell'.split(' '));
 const label = 'local-browser.sbx';
+const executable = value => basename(value || '').replace(/\.exe$/i, '').toLowerCase();
 
 function validName(value) {
   return typeof value === 'string' && value.length >= 2 && value.length <= 63 && value !== 'default' &&
@@ -38,7 +39,7 @@ function sshLaunch(args) {
 
 function readLaunch(argv) {
   const args = argv.slice(1);
-  if (basename(argv[0] || '') === 'ssh') return sshLaunch(args);
+  if (executable(argv[0]) === 'ssh') return sshLaunch(args);
   let i = 0;
   while (globalFlags.has(args[i])) i++;
   if (args[i]?.split('=')[0] === '--cloud') return { cloud: true };
@@ -90,8 +91,9 @@ function readLaunch(argv) {
 async function sbxProcess(info) {
   const fg = info.foreground;
   if (!fg || !Number.isSafeInteger(fg.pid) || !Number.isSafeInteger(info.pid)) return null;
-  if (basename(fg.name || '') === 'sbx' || basename(fg.argv?.[0] || '') === 'sbx') return fg.argv || [];
-  if (basename(fg.name || '') === 'ssh' || basename(fg.argv?.[0] || '') === 'ssh') {
+  if (executable(fg.name) === 'sbx' || executable(fg.argv?.[0]) === 'sbx') return fg.argv || [];
+  if (process.platform === 'win32') return executable(info.argv?.[0]) === 'sbx' ? info.argv : null;
+  if (executable(fg.name) === 'ssh' || executable(fg.argv?.[0]) === 'ssh') {
     // The managed OpenSSH ProxyCommand is a live sbx child. A matching suffix
     // by itself could be an unrelated host in the user's SSH configuration.
     try {
@@ -133,7 +135,7 @@ async function resolveSandbox(info, sbx, linkName) {
   const marked = info.labels?.[label];
   const argv = await sbxProcess(info);
   if (argv === null && !marked) {
-    const program = basename(info.foreground?.name || info.foreground?.argv?.[0] || info.argv?.[0] || '');
+    const program = executable(info.foreground?.name || info.foreground?.argv?.[0] || info.argv?.[0]);
     if (program === 'sbx') throw new Error('Herdr is still identifying this Docker Sandbox. Click the link again when its terminal is ready.');
     if (linkName && program === 'ssh') {
       throw new Error('This SSH terminal is connected to another host. Open the remote service’s loopback URL or publish its sandbox port on that host.');

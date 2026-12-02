@@ -2,18 +2,26 @@
 
 Click a dev-server URL in a Herdr Desktop terminal to open the app in Herdr’s browser. If the agent runs on a remote machine, Local Browser forwards its service to an available port on your computer. You can mark a page element or region and send the notes and screenshot back to a Herdr agent.
 
-![Annotation controls in the Local Browser preview](preview.png)
+![A Windows development server beside the Local Browser split in Herdr, with a numbered annotation on the preview](preview.png)
 
 ## Install or upgrade
 
-Open **Herdr Desktop** and select the layout where you want previews. Run the installer on the computer running Herdr Desktop, including when the agent runs on another machine.
+Open **Herdr Desktop** and select the layout where you want previews. Use the same install commands on macOS, Linux, and Windows. Run them on the Herdr Desktop host, even if the agent runs on another machine. On Windows, use PowerShell or another native Windows terminal.
 
 ### Install directly from GitHub
 
-With Node.js 22+, npm and Git installed, run the following command in a host terminal. Run it again to upgrade.
+With Node.js 22+, npm and Git installed, paste the command for your shell. Run it again to upgrade.
+
+**macOS and Linux**
 
 ```sh
 npx --yes github:1offdev/herdr-local-browser
+```
+
+**Windows PowerShell**
+
+```powershell
+npx.cmd --yes github:1offdev/herdr-local-browser
 ```
 
 ### Install manually from a ZIP or checkout
@@ -44,15 +52,16 @@ The installer copies the mod, records the tools on your host, and puts `local-br
 
 - **macOS** uses a packaged WebKit helper for Intel and Apple silicon on macOS 13 or later. You need Node.js 22+ and the `hc` and `herdr-app` commands supplied with Herdr Desktop.
 - **Linux** uses Chromium through `terminal-browser` in a Herdr split. Install Node.js 22+ and make `terminal-browser`, `hc` and `herdr-app` available on the host. [terminal-browser installation](https://github.com/zenbu-labs/terminal-browser#installation)
-- **Docker Sandbox previews** also need Docker Sandboxes `sbx` 0.54 or later, signed in on the Herdr host. If you install `sbx` later in a directory outside your desktop session’s PATH, rerun the installer from a shell that can run `sbx`. [Docker Sandboxes setup](https://docs.docker.com/ai/sandboxes/get-started/)
+- **Windows** needs Node.js 22+, native Herdr Desktop and Herdr Core, and the Microsoft Edge WebView2 Evergreen Runtime. On first install, the terminal shows the SDK download from Microsoft NuGet. Setup verifies the download and builds and caches the helper using the compiler included with Windows. If setup reports that the runtime is missing, install it and rerun the same command. [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)
+- **Docker Sandbox previews** also need Docker Sandboxes `sbx` 0.54 or later, signed in on the Herdr host. The Windows relay uses Python 3 inside the sandbox. If you install `sbx` in a custom directory, rerun the installer from a shell that can run it. [Docker Sandboxes setup](https://docs.docker.com/ai/sandboxes/get-started/)
 
 On upgrade, the installer saves the previous mod in the app home’s `data/local-browser-backups/`. If it finds local edits, move that copy aside before upgrading.
 
 ## Open and annotate an app
 
-1. Start your app and print its HTTP(S) URL in the agent’s terminal. Use **⌘-click** on macOS or **Ctrl-click** on Linux. The mod handles `localhost`, `127.0.0.1`, `[::1]`, and the printed listen addresses `0.0.0.0` and `[::]`.
-2. On macOS, an AppKit companion window containing a `WKWebView` sits over the preview pane. It uses Herdr’s layout snapshot to track its position. It needs neither macOS Accessibility nor Screen Recording permission. WebKit draws the interactive page and captures a screenshot when you press Send. On Linux the preview runs terminal-browser. Use the preview’s navigation and reload controls to review changes.
-3. Click **Annotate**, the picker between Reload and the address field on macOS. Linux has an **Annotate** control inside the page. Hover over an element to see its dimensions, text color and font. Click the element or drag to select an area.
+1. Start your app and print its HTTP(S) URL in the agent’s terminal. Use **Cmd-click** on macOS or **Ctrl-click** on Linux and Windows. The mod handles `localhost`, `127.0.0.1`, `[::1]`, and the printed listen addresses `0.0.0.0` and `[::]`.
+2. On macOS and Windows, the native webview fills the preview split and follows it as you move or resize the Herdr window. The preview hides when you switch tabs or open a Herdr overlay. macOS uses `WKWebView`, and Windows uses WebView2. Linux runs terminal-browser in the split. Close the split to end the preview.
+3. On macOS and Windows, click **Annotate** between Reload and the address field. On Linux, the control appears inside the page. Hover over an element to see its dimensions, text color and font. Click the element or drag to select an area.
 4. Type a note in the editor beside the selection. Press **Return** or click the up arrow to save it. **Shift-Return** adds a line break. Click a numbered pin to edit or delete its note. Hold **Space** to interact with the page while selecting.
 5. The bottom annotation bar shows the number of saved notes. Drag its six-dot grip if it covers something you want to select. Click **Send** before navigating or reloading. The agent in the originating terminal receives paths to `notes.json` and a screenshot of the marked viewport. For a sandbox agent, the files are copied into that sandbox’s `/tmp`.
 
@@ -65,13 +74,13 @@ Start the server on the remote machine. It can listen on loopback. For example, 
 
 SSH forwarding uses your installed OpenSSH client. The destination must accept a noninteractive connection using your configured key, SSH agent, or shared SSH connection, and the server must permit TCP forwarding.
 
-If the Herdr machine uses a custom `--via` connection, Local Browser uses that command to reach it. This mode needs a POSIX shell and Python 3 on the remote machine. Sending annotations to a remote Herdr agent requires the usual macOS or Linux shell utilities on that machine.
+On macOS and Linux, Local Browser can also use a Herdr machine's custom `--via` connection. This mode needs a POSIX shell and Python 3 on the remote machine. Windows supports OpenSSH and direct Docker Sandbox connections registered with a launcher such as `sbx.exe exec -i NAME sh -lc`. Sending annotations to a remote Herdr agent requires the usual macOS or Linux shell utilities on that machine.
 
 ## Docker Sandbox links
 
-Start your dev server **inside the sandbox** and configure it to listen on a guest network interface. For example, `npm run dev -- --host 0.0.0.0` works for Vite. Docker port publishing needs this binding to reach the app. Now click the app’s guest URL, such as `http://localhost:5173/tasks?filter=open`, in its Herdr terminal.
+Start your dev server **inside the sandbox** and open its URL, such as `http://localhost:5173/tasks?filter=open`, from the Herdr terminal. On Windows, Ctrl-click to preview through an `sbx exec` relay to the sandbox’s loopback interface. Closing the preview releases its host port.
 
-The mod asks `sbx port ls` for a matching TCP loopback mapping. When needed, it asks Docker to allocate an available host port. It opens the resulting host URL and preserves the path, query, and fragment. An app already using port 5173 on the host can keep using it. Repeated clicks reuse the published port. Use `sbx port ls NAME` to see mappings and `sbx port unpublish NAME HOST_PORT:GUEST_PORT` to remove an individual mapping. [Docker port publishing](https://docs.docker.com/ai/sandboxes/workflows/development/)
+On macOS and Linux, for sandbox previews outside a registered Herdr remote space, configure the app to listen on a guest network interface. For example, `npm run dev -- --host 0.0.0.0` works for Vite. The mod uses `sbx port ls` to reuse a matching TCP loopback mapping or asks Docker to allocate an available host port. Use `sbx port unpublish NAME HOST_PORT:GUEST_PORT` to remove a mapping. [Docker port publishing](https://docs.docker.com/ai/sandboxes/workflows/development/)
 
 To link a sandbox app from an **outer agent chat running in Herdr**, print its name in the URL, for example `http://my-sandbox.sbx:3000/todos`. The mod checks that exact name against `sbx ls -q` on the host and opens the forwarded URL. This also works for a detached sandbox. Notes and screenshots from an outer agent’s preview stay on the desktop. A sandbox agent receives them inside its own environment.
 
@@ -85,15 +94,31 @@ If you reuse that terminal for host commands, clear its label with `hc label t7 
 
 ## Local data and removal
 
-The default app home is `~/.config/herdr-app/`. Setup honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. The mod records executable directories in `data/local-browser/tool-path`. Each successful annotation send creates a private `/tmp/herdr-annotation-…` directory where the originating agent runs. You can remove these directories once the agent has finished with them.
+The default app home is `~/.config/herdr-app/`. Setup honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. The mod records executable directories in `data/local-browser/tool-path`. On Windows, that data folder also holds the built helper and its WebView2 profile. Each successful annotation send leaves a private `herdr-annotation-*` directory in the originating agent's temporary folder. You can remove these directories once the agent has finished with them.
 
-To remove the mod, close its preview splits, remove `local-browser` from your personal layout’s `link_handlers`, and move `mods/local-browser/` out of the app home. To restore the previous version, move the backup printed during upgrade back into `mods/local-browser/`.
+Run the uninstaller on the Herdr Desktop host. The GitHub commands work from any directory.
+
+**macOS and Linux**
+
+```sh
+npx --yes github:1offdev/herdr-local-browser --uninstall
+```
+
+**Windows PowerShell**
+
+```powershell
+npx.cmd --yes github:1offdev/herdr-local-browser --uninstall
+```
+
+From a local checkout or extracted release ZIP, run `node install.mjs --uninstall`.
+
+The same uninstall command works on Windows, macOS, and Linux, including while Herdr is closed. It removes the link handler from each layout that uses it and moves the mod to a backup under `data/local-browser-backups/`. It keeps browser data in `data/local-browser/`. Close any preview splits still open in Herdr when you’re done with them. To re-enable the mod, run the install command again in the layout you want.
 
 ## Development
 
-The Herdr mod lives in `mods/local-browser/`. Its manifest is `mod.json`, the URL click handler is `link.js`, and the macOS helper and Swift source are in `native/`. From the repository root, validate the mod with `herdr-app check mods/local-browser`.
+The Herdr mod lives in `mods/local-browser/`. Its manifest is `mod.json`, the URL click handler is `link.js`, and `native/` contains the macOS helper, Swift source, and Windows C# source. From the repository root, validate the mod with `herdr-app check mods/local-browser`.
 
-Run the routing and forwarding tests with `node --test tests/*.test.mjs`. The SSH integration test uses an isolated loopback SSH server and temporary keys.
+Run the full routing and forwarding suite on macOS or Linux with `node --test tests/*.test.mjs`. On Windows, run the link and SSH argument tests with `node --test tests/link.test.mjs tests/ssh-source.test.mjs`. The SSH integration test uses an isolated loopback SSH server and temporary keys.
 
 After editing Swift, run `./scripts/build-webview.sh` on a Mac with the Xcode Command Line Tools. It rebuilds the bundled helper for Apple silicon and Intel. Run `node install.mjs` to try your changes in Herdr Desktop.
 

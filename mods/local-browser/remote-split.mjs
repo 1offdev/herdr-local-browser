@@ -14,7 +14,7 @@ const script = fileURLToPath(import.meta.url);
 const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
 
 async function json(binary, args, env, timeout = 20000) {
-  const {stdout} = await execute(binary, args, {env, timeout, maxBuffer: 4 * 1024 * 1024});
+  const {stdout} = await execute(binary, args, {env, timeout, windowsHide:true, maxBuffer: 4 * 1024 * 1024});
   const result = JSON.parse(stdout);
   if (result.error) throw new Error(String(result.error));
   return result;
@@ -22,7 +22,7 @@ async function json(binary, args, env, timeout = 20000) {
 
 // Same local socket used by herdr-app. A hidden preview can check its pane's
 // lifetime without launching a CLI process or repainting the desktop each time.
-function desktop(home, request) {
+function desktopSocket(home, request) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(join(home, 'herdr-app.sock'));
     socket.setEncoding('utf8');
@@ -44,6 +44,14 @@ function desktop(home, request) {
     });
     socket.once('close', () => reject(new Error('Herdr Desktop disconnected.')));
   });
+}
+
+function desktopClient(app, home) {
+  if (process.platform !== 'win32') return request => desktopSocket(home, request);
+  // Herdr uses AF_UNIX on Windows. Node treats IPC paths as named pipes
+  // there, so let Herdr's native CLI speak to its own socket.
+  const env = {...process.env, HERDR_APP_HOME:home};
+  return request => json(app, request.ls ? ['ls'] : ['do', request.do, JSON.stringify(request.args)], env, 7000);
 }
 
 function findPane(world, pane) {
@@ -80,11 +88,11 @@ async function selected(home, tab, pane) {
   } catch { return false; }
 }
 
-async function attach(home, pane, terminal, hostTerminal, requireSelection = false) {
+async function attach(desktop, home, pane, terminal, hostTerminal, requireSelection = false) {
   const limit = Date.now() + 8000;
-  const action = (name, args) => desktop(home, {do:name, args});
+  const action = (name, args) => desktop({do:name, args});
   do {
-    const owner = findPane(await desktop(home, {ls:true}), pane);
+    const owner = findPane(await desktop({ls:true}), pane);
     if (owner?.terminal !== terminal || !owner.visible) throw new Error('The preview pane was closed or its tab changed.');
     if (requireSelection && !await selected(home, owner.tab, pane)) return;
     await action('terminal.show', {pane, terminal:hostTerminal});
@@ -101,7 +109,8 @@ async function attach(home, pane, terminal, hostTerminal, requireSelection = fal
 async function launch([app, sourcePane, sourceTab, ...preview]) {
   const [node, , , hc, , , , home] = preview;
   const env = {...process.env, HERDR_APP_HOME:home};
-  const before = await desktop(home, {ls:true});
+  const desktop = desktopClient(app, home);
+  const before = await desktop({ls:true});
   const source = findPane(before, sourcePane);
   if (!source || (sourceTab && source.tab !== sourceTab) || !source.visible) throw new Error('The source terminal is no longer visible.');
   const record = await json(hc, ['get', source.terminal, '--json'], env);
@@ -109,7 +118,7 @@ async function launch([app, sourcePane, sourceTab, ...preview]) {
   const dir = await mkdtemp(join(tmpdir(), 'herdr-preview-split-'));
   let terminal, hostTerminal;
   try {
-    const current = findPane(await desktop(home, {ls:true}), sourcePane);
+    const current = findPane(await desktop({ls:true}), sourcePane);
     if (!current?.visible || current.tab !== source.tab || current.terminal !== source.terminal) {
       throw new Error('The source terminal changed before the preview could split.');
     }
@@ -119,13 +128,13 @@ async function launch([app, sourcePane, sourceTab, ...preview]) {
     terminal = split.terminal;
     if (!pane || !terminal) throw new Error('Herdr did not identify the new preview split.');
     const result = await json(hc, ['run', '--bg', '--rm', '--no-parent', '--no-notify', '--json', '--',
-      node, script, 'supervise', pane, terminal, token, dir, ...preview], env);
+      node, script, 'supervise', app, pane, terminal, token, dir, ...preview], env);
     hostTerminal = result.address;
     if (!/^t[0-9a-z]+$/.test(hostTerminal)) throw new Error('Herdr could not start the browser on the desktop.');
-    await attach(home, pane, terminal, hostTerminal);
-    const mounted = findPane(await desktop(home, {ls:true}), pane);
+    await attach(desktop, home, pane, terminal, hostTerminal);
+    const mounted = findPane(await desktop({ls:true}), pane);
     if (mounted?.terminal !== terminal) throw new Error('The preview pane closed while opening.');
-    await desktop(home, {do:'pane.rename', args:{pane, name:'Local Browser'}}).catch(() => {});
+    await desktop({do:'pane.rename', args:{pane, name:'Local Browser'}}).catch(() => {});
     await writeFile(join(dir, 'attached'), '');
     console.log(JSON.stringify({pane, terminal, hostTerminal}));
   } catch (error) {
@@ -134,7 +143,7 @@ async function launch([app, sourcePane, sourceTab, ...preview]) {
     else {
       // A lost command reply can follow a successful split. Reconcile only
       // new siblings, and check their unique argv token before ending one.
-      const after = await desktop(home, {ls:true}).catch(() => null);
+      const after = await desktop({ls:true}).catch(() => null);
       const siblings = after?.spaces.flatMap(s => s.tabs).find(t => t.id === source.tab)?.terminals ?? [];
       for (const sibling of siblings) if (!findPane(before, sibling.pane)) {
         await endHolder(hc, sibling.terminal, token, env).catch(() => {});
@@ -145,9 +154,10 @@ async function launch([app, sourcePane, sourceTab, ...preview]) {
   }
 }
 
-async function supervise([pane, terminal, token, dir, ...preview]) {
+async function supervise([app, pane, terminal, token, dir, ...preview]) {
   const [node, , , hc, , , , home] = preview;
   const env = {...process.env, HERDR_APP_HOME:home, HERDR_BROWSER_ANCHOR_TERMINAL:terminal, HERDR_BROWSER_ANCHOR_PANE:pane};
+  const desktop = desktopClient(app, home);
   const stop = new AbortController();
   let child;
   const stopPreview = () => {
@@ -172,7 +182,7 @@ async function supervise([pane, terminal, token, dir, ...preview]) {
         await sleep(1000, undefined, {signal:stop.signal}).catch(() => {});
         if (stop.signal.aborted) break;
         let world;
-        try { world = await desktop(home, {ls:true}); }
+        try { world = await desktop({ls:true}); }
         catch {
           if (Date.now() - lastContact > 15000) break;
           nextViewCheck = 0;
@@ -191,8 +201,8 @@ async function supervise([pane, terminal, token, dir, ...preview]) {
           // A desktop restart or explicit pane.focus can restore the holder.
           // Repair only a selected preview; terminal.show focuses its pane.
           nextViewCheck = Date.now() + 2500;
-          try { await desktop(home, {do:'terminal.scroll', args:{terminal:process.env.HC_TERMINAL_ID, lines:0}}); }
-          catch { await attach(home, pane, terminal, process.env.HC_TERMINAL_ID, true).catch(() => {}); }
+          try { await desktop({do:'terminal.scroll', args:{terminal:process.env.HC_TERMINAL_ID, lines:0}}); }
+          catch { await attach(desktop, home, pane, terminal, process.env.HC_TERMINAL_ID, true).catch(() => {}); }
         }
         if (!owner.visible) nextViewCheck = 0;
       }

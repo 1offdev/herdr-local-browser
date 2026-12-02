@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
@@ -21,7 +21,8 @@ export async function removeSandboxFiles(sbx, name, directory) {
   await execute(sbx, ['exec', name, 'rmdir', directory], options);
 }
 
-export async function stageSandboxFiles(sbx, name, directory) {
+export async function stageSandboxFiles(sbx, name, sourceDirectory) {
+  const directory = '/tmp/' + basename(sourceDirectory);
   validateDirectory(directory);
   await execute(sbx, ['exec', name, 'mkdir', '-m', '700', directory], options);
   try {
@@ -32,7 +33,7 @@ export async function stageSandboxFiles(sbx, name, directory) {
         'exec', '-i', name, 'sh', '-c', 'umask 077 && cat > "$1"',
         'herdr-annotation', directory + '/' + file,
       ], options);
-      const upload = pipeline(createReadStream(join(directory, file)), copy.child.stdin);
+      const upload = pipeline(createReadStream(join(sourceDirectory, file)), copy.child.stdin);
       // Wait for both sides before removing a partially written batch.
       const results = await Promise.allSettled([copy, upload]);
       const failure = results.find(result => result.status === 'rejected');

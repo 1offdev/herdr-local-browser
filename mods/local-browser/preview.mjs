@@ -1,15 +1,17 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, join, posix, win32 } from 'node:path';
+import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { openNativePreview } from './native-session.mjs';
+import { openWindowsPreview } from './windows-session.mjs';
 import { findTarget, openDebugger } from './browser-connection.mjs';
 import { resolvePreviewSource } from './sandbox-source.mjs';
 import { hostPreviewUrl } from './sandbox-ports.mjs';
 import { stageSandboxFiles, removeSandboxFiles } from './sandbox-files.mjs';
 import { stageRemoteFiles, removeRemoteFiles } from './remote-files.mjs';
-import { openRemoteForward, openSshForward } from './remote-forward.mjs';
+import { openDockerSandboxForward, openRemoteForward, openSshForward } from './remote-forward.mjs';
 import { sshForTerminal } from './ssh-source.mjs';
 
 const execute = promisify(execFile);
@@ -38,8 +40,8 @@ async function sourceTerminal() {
 function sourceAgent(t) {
   if (!t.reported || !t.status?.app || !t.foreground?.pid) return null;
   // A shell may outlive the agent that first printed this link.
-  const name = basename(t.foreground.name ?? '').replace(/^-/, '').toLowerCase();
-  if (!name || /^(?:ba|da|z|k|fi|tc|c)?sh$|^(nu|pwsh|xonsh)$/.test(name)) return null;
+  const name = win32.basename(t.foreground.name ?? '').replace(/^-|\.exe$/gi, '').toLowerCase();
+  if (!name || /^(?:ba|da|z|k|fi|tc|c)?sh$|^(nu|pwsh|xonsh|powershell|cmd)$/.test(name)) return null;
   return { app:t.status.app, state:t.status.state, pid:t.foreground.pid, created:t.created_ms, identity:t.identity };
 }
 
@@ -62,7 +64,8 @@ async function getRecipient(original) {
 async function deliver(payload, screenshot, original) {
   // The terminal receives only a fixed-form reference with a portable safe path.
   // Page text and user notes never become shell input, even on an agent exit race.
-  const directory = await mkdtemp('/tmp/herdr-annotation-');
+  const windows = process.platform === 'win32';
+  const directory = await mkdtemp(windows ? join(tmpdir(), 'herdr-annotation-') : '/tmp/herdr-annotation-');
   let guestDirectory;
   try {
     const notes = join(directory, 'notes.json');
@@ -71,9 +74,16 @@ async function deliver(payload, screenshot, original) {
     await writeFile(image, Buffer.from(screenshot, 'base64'), {mode:0o600});
     if (machine) guestDirectory = await stageRemoteFiles(hc, machine, directory);
     else if (original.recipientSandbox) guestDirectory = await stageSandboxFiles(sbx, original.recipientSandbox, directory);
-    const agentDirectory = guestDirectory || directory;
+    const agentPath = name => {
+      if (guestDirectory) return posix.join(guestDirectory, name);
+      if (!windows) return join(directory, name);
+      // Quote paths with spaces, and avoid cmd.exe variable expansion if the
+      // agent exits just before Herdr delivers the prompt to its terminal.
+      if (/[%!"\x00-\x1f]/.test(directory)) throw new Error('Use a Windows TEMP folder without quotes, percent signs, or exclamation marks.');
+      return '"' + join(directory, name).replace(/\\/g, '/') + '"';
+    };
     const current = await getRecipient(original);
-    const message = '# Herdr preview request. Read ' + join(agentDirectory, 'notes.json') + ' for the user annotations and inspect ' + join(agentDirectory, 'preview.png') + ' for the numbered selections. Apply the requested changes to the running app.';
+    const message = '# Herdr preview request. Read ' + agentPath('notes.json') + ' for the user annotations and inspect ' + agentPath('preview.png') + ' for the numbered selections. Apply the requested changes to the running app.';
     const args = ['send', terminal, message, '--json'];
     // Herdr accepts --if for idle and working only. Its normal blocked-dialog
     // protection also applies to done agents.
@@ -112,12 +122,15 @@ function validateBatch(data, location, original) {
   }
 }
 
-async function installOverlay(cdp, original) {
+async function installOverlay(cdp, original, nativeToolbar = false) {
   const world = 'herdr-preview-' + randomUUID();
   const contexts = new Map();
-  let mainFrame;
+  let mainFrame, annotationContext;
   let sending = false;
-  const injection = await readFile(new URL('./annotate.js', import.meta.url), 'utf8');
+  const source = await readFile(new URL('./annotate.js', import.meta.url), 'utf8');
+  const injection = nativeToolbar
+    ? 'globalThis.herdrAnnotationState = active => herdrAnnotationToolbar(active ? "on" : "off");\n' + source
+    : source;
   const evaluate = async (contextId, expression) => {
     const answer = await cdp.send('Runtime.evaluate', {contextId, expression, returnByValue:true, awaitPromise:true});
     if (answer.exceptionDetails) throw new Error('The preview changed during the request.');
@@ -145,24 +158,47 @@ async function installOverlay(cdp, original) {
     } finally { sending = false; }
   }
   cdp.event = (method, params) => {
-    if (method === 'Page.frameNavigated' && !params.frame.parentId) mainFrame = params.frame.id;
+    if (method === 'Page.frameNavigated' && !params.frame.parentId) {
+      mainFrame = params.frame.id;
+      annotationContext = undefined;
+    }
     if (method === 'Runtime.executionContextCreated' && params.context.name === world) {
       contexts.set(params.context.id, params.context.auxData?.frameId);
     }
-    if (method === 'Runtime.executionContextDestroyed') contexts.delete(params.executionContextId);
-    if (method === 'Runtime.executionContextsCleared') contexts.clear();
+    if (method === 'Runtime.executionContextDestroyed') {
+      contexts.delete(params.executionContextId);
+      if (annotationContext === params.executionContextId) annotationContext = undefined;
+    }
+    if (method === 'Runtime.executionContextsCleared') {
+      contexts.clear();
+      annotationContext = undefined;
+    }
+    if (nativeToolbar && method === 'Runtime.bindingCalled' && params.name === 'herdrAnnotationToolbar' &&
+        mainFrame && contexts.get(params.executionContextId) === mainFrame) {
+      annotationContext = params.executionContextId;
+      void cdp.send('Preview.annotation', {active:params.payload === 'on'}).catch(() => {});
+    }
+    if (nativeToolbar && method === 'Preview.toggleAnnotation' && annotationContext !== undefined) {
+      void evaluate(annotationContext, 'globalThis.herdrAnnotationToggle?.()').catch(() => {});
+    }
     if (method === 'Runtime.bindingCalled' && params.name === 'herdrAnnotationSend') void handoff(params);
   };
   await cdp.send('Page.enable');
   mainFrame = (await cdp.send('Page.getFrameTree')).frameTree.frame.id;
   await cdp.send('Runtime.enable');
   await cdp.send('Runtime.addBinding', {name:'herdrAnnotationSend', executionContextName:world});
+  if (nativeToolbar) await cdp.send('Runtime.addBinding', {name:'herdrAnnotationToolbar', executionContextName:world});
   // Browser refreshes create a new isolated world. The reviewed app cannot call
   // the binding from its JavaScript. Subframes and external navigation get no UI.
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:injection, worldName:world, runImmediately:true});
 }
 
 async function showBrowser(previewUrl, original) {
+  if (process.platform === 'win32') {
+    process.exitCode = await openWindowsPreview(browser, previewUrl, appHome, hc,
+      original && (cdp => installOverlay(cdp, original, true)));
+    return;
+  }
   if (basename(browser) === 'herdr-webview') {
     const onAnnotation = original && (async (payload, screenshot) => {
       // WebKit checks the current top-level URL in its isolated world before sending.
@@ -204,7 +240,7 @@ async function main() {
   if (typeof WebSocket !== 'function') throw new Error('Install Node.js 22 or newer to run Local Browser.');
   if (!address) throw new Error('Expected a Herdr terminal address.');
   const record = await sourceTerminal();
-  const program = basename(record.foreground?.name || record.foreground?.argv?.[0] || record.argv?.[0] || '');
+  const program = win32.basename(record.foreground?.name || record.foreground?.argv?.[0] || record.argv?.[0] || '').replace(/\.exe$/i, '').toLowerCase();
   if (machine && (program === 'ssh' || program === 'sbx' || record.labels?.['local-browser.sbx'])) {
     throw new Error('This terminal on ' + machine + ' is connected to another environment. Open the link from a Herdr space for the machine running the service.');
   }
@@ -222,11 +258,12 @@ async function main() {
   try {
     let previewUrl = local.href;
     if (machine || ssh) {
-      forward = machine ? await openRemoteForward(hc, machine, previewUrl) : await openSshForward(ssh.target, ssh.options, previewUrl);
+      forward = machine ? await openRemoteForward(hc, machine, previewUrl, sbx) : await openSshForward(ssh.target, ssh.options, previewUrl);
       previewUrl = forward.url;
       console.log('Opening ' + (machine || ssh.target) + ' through ' + new URL(previewUrl).origin);
     } else if (sandbox) {
-      previewUrl = await hostPreviewUrl(sbx, sandbox, guestUrl);
+      if (process.platform === 'win32') forward = await openDockerSandboxForward(sbx, sandbox, guestUrl);
+      previewUrl = forward?.url ?? await hostPreviewUrl(sbx, sandbox, guestUrl);
       console.log('Opening sandbox ' + sandbox + ' through ' + new URL(previewUrl).origin);
     }
     // A plain interactive SSH client has no Herdr agent identity on the far end.

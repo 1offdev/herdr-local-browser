@@ -90,10 +90,26 @@ function sshTarget(target) {
 export async function openSshForward(target, sshOptions, input) {
   const remote = endpoint(input);
   const destination = sshTarget(target);
+  const addr = remote.host === '::1' ? '[::1]' : remote.host;
+  if (process.platform === 'win32') {
+    // Windows OpenSSH does not support the multiplexed Unix sockets used below.
+    // Give each loopback connection its own SSH stdio forward.
+    return listen(remote, client => {
+      const child = spawn('ssh.exe', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+        '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no', '-o', 'RemoteCommand=none',
+        ...sshOptions, '-W', addr + ':' + remote.port, '--', destination],
+      {windowsHide:true, stdio:['pipe', 'pipe', 'inherit']});
+      child.on('error', error => { console.error(error.message); client.destroy(); });
+      child.once('close', code => { if (code !== 0) client.destroy(); });
+      child.stdin.on('error', () => client.destroy());
+      client.once('close', () => child.kill());
+      client.pipe(child.stdin);
+      child.stdout.pipe(client);
+    });
+  }
   // A short, private Unix socket fits OpenSSH's path limit on both Mac and Linux.
   const dir = await mkdtemp('/tmp/herdr-forward-');
   const path = dir + '/socket';
-  const addr = remote.host === '::1' ? '[::1]' : remote.host;
   const forward = path + ':' + addr + ':' + remote.port;
   // Look up the user's own ControlPath so password/MFA sessions with an SSH
   // config master can lend a connection. Otherwise start a private master.
@@ -206,18 +222,23 @@ async function openViaForward(profile, input) {
   }
   const quoted = "'" + relay.replaceAll("'", "'\\''") + "'";
   const command = 'exec python3 -u -c ' + quoted + ' ' + remote.host + ' ' + remote.port;
+  return openRelay(remote, profile.name, '/bin/sh', viaCommand(profile.target, command));
+}
+
+function openRelay(remote, name, program, args) {
+  const windows = process.platform === 'win32';
   const children = new Set();
   function stop(child) {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
     child.stdin.destroy();
+    if (windows) { child.kill(); return; }
     try { process.kill(-child.pid, 'SIGTERM'); }
     catch (e) { if (e.code !== 'ESRCH') child.kill(); }
   }
   const stopChildren = () => { for (const child of children) stop(child); };
   process.once('exit', stopChildren);
   return listen(remote, client => {
-    const child = spawn('/bin/sh', viaCommand(profile.target, command),
-      { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const child = spawn(program, args, {stdio:['pipe', 'pipe', 'pipe'], detached:!windows, windowsHide:true});
     children.add(child);
     let diagnostic = '';
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-2000); });
@@ -226,7 +247,7 @@ async function openViaForward(profile, input) {
     client.once('close', () => stop(child));
     child.once('close', code => {
       children.delete(child);
-      if (code && diagnostic) console.error('Forward to %s failed: %s', profile.name, diagnostic.trim());
+      if (code && diagnostic) console.error('Forward to %s failed: %s', name, diagnostic.trim());
       if (code !== 0) client.destroy();
     });
     client.pipe(child.stdin);
@@ -239,12 +260,36 @@ async function openViaForward(profile, input) {
   });
 }
 
-export async function openRemoteForward(hc, machine, input) {
+export async function openDockerSandboxForward(sbx, sandbox, input) {
+  const remote = endpoint(input);
+  const execArgs = ['exec', '-i', sandbox, 'python3'];
+  try {
+    await execute(sbx, [...execArgs, '-c', 'import socket, threading'], {timeout:15000, windowsHide:true});
+  } catch (error) {
+    throw new Error('Could not reach Docker Sandbox ' + sandbox + ' with sbx and Python 3. ' +
+      (error.stderr?.trim() || error.message));
+  }
+  return openRelay(remote, sandbox, sbx, [...execArgs, '-u', '-c', relay, remote.host, String(remote.port)]);
+}
+
+// Match the Docker Sandbox's name from the transport, which can differ from
+// the Herdr machine alias. Only direct sbx exec shell launchers identify a box.
+function dockerSandboxTarget(target) {
+  const command = /^(?:"([^"]+)"|([^\s]+))\s+exec\s+-i\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\s+(?:sh|bash)\s+-(?:c|lc|cl)\s*$/i.exec(target);
+  if (command && /(?:^|[\\/])sbx(?:\.exe)?$/i.test(command[1] || command[2])) return command[3];
+}
+
+export async function openRemoteForward(hc, machine, input, sbx = 'sbx') {
   const { stdout } = await execute(hc, ['machine', 'ls', '--json'], { timeout: 5000 });
   const profile = JSON.parse(stdout).machines.find(entry => entry.name === machine);
   if (!profile || profile.state !== 'connected') {
     throw new Error('Remote machine ' + machine + ' is ' + (profile?.state || 'unregistered') +
       '. Reconnect it in Herdr and reopen the preview.');
+  }
+  if (profile.via && process.platform === 'win32') {
+    const sandbox = dockerSandboxTarget(profile.target);
+    if (!sandbox) throw new Error('Windows previews need an OpenSSH or direct Docker Sandbox machine connection.');
+    return openDockerSandboxForward(sbx, sandbox, input);
   }
   return profile.via ? openViaForward(profile, input) : openSshForward(profile.target, [], input);
 }

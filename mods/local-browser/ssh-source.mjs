@@ -1,6 +1,7 @@
 import { isIPv6 } from 'node:net';
 import { basename, isAbsolute } from 'node:path';
 
+const isSsh = value => /^ssh(?:\.exe)?$/i.test(basename(value || ''));
 const username = /^[a-z0-9_][a-z0-9_.-]*$/i;
 const hostname = /^[a-z0-9_][a-z0-9_.-]*$/i;
 const shortOption = new Map([['port', 'p'], ['user', 'l'], ['proxyjump', 'J']]);
@@ -71,14 +72,14 @@ function connectionOption(options, flag, value, cwd, target) {
 
 export function sshForTerminal(record) {
   const fg = record.foreground;
-  if (!fg && basename(record.argv?.[0] || '') === 'ssh') {
+  if (!fg && isSsh(record.argv?.[0])) {
     throw new Error('Herdr is still identifying this SSH session. Click the link again once the remote terminal is ready.');
   }
-  if (!fg || basename(fg.name || fg.argv?.[0] || '') !== 'ssh') return null;
+  if (!fg || !isSsh(fg.name || fg.argv?.[0])) return null;
   let args = fg.argv;
-  if (!args || args.length < 2 || basename(args[0]) !== 'ssh') {
+  if (!args || args.length < 2 || !isSsh(args[0])) {
     if (!Number.isInteger(fg.pid) || fg.pid !== record.pid || record.argv?.length < 2 ||
-        basename(record.argv?.[0] || '') !== 'ssh') {
+        !isSsh(record.argv?.[0])) {
       unsupported('Herdr could not identify the destination of the clicked SSH session.');
     }
     args = record.argv;

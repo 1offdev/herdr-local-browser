@@ -8,13 +8,14 @@ const src = await readFile(new URL('../mods/local-browser/link.js', import.meta.
 const shim = `
   export const calls = [], notices = [], availablePanes = [], launches = [];
   export const launchResult = {code: 0, stderr: ''};
-  export const appHome = () => '/tmp/herdr-test';
+  export const settings = { home:'/tmp/herdr-test', toolDirs:'/usr/bin', windowsTools:null };
+  export const appHome = () => settings.home;
   export const exec = async (binary, argv) => {
     if (binary === '/bin/sh') return { code: 0, stdout: '/usr/bin/node\\n/usr/bin/hc\\n/usr/bin/herdr-app\\n/mock/herdr-webview\\n' };
     launches.push({binary, argv});
     return launchResult;
   };
-  export const readTextFile = async () => '/usr/bin';
+  export const readTextFile = async path => path.endsWith('/windows-tools.json') ? settings.windowsTools : settings.toolDirs;
   export const run = (command, args) => calls.push({command, args});
   export const notify = message => notices.push(message);
   export const panes = () => availablePanes;
@@ -77,4 +78,30 @@ test('local clicks still split beside the source, and external links pass throug
   assert.equal(last.args.argv[4], 't7');
   assert.equal(await handleLink({link:{...link, url:'https://example.org/'}, source}), 'pass');
   assert.equal(desktop.calls.at(-1), last);
+});
+
+test('Windows starts the WebView2 helper from the recorded executable paths', async () => {
+  const home = 'C:/Users/Dev User/.config/herdr-app';
+  const paths = ['C:/Program Files/nodejs/node.exe', 'C:/Tools/hc.exe', 'C:/Tools/herdr-app.exe',
+    home + '/data/local-browser/webview2/herdr-webview.exe', null];
+  const original = {...desktop.settings};
+  Object.assign(desktop.settings, {home, toolDirs:'C:/Program Files/nodejs;C:/Tools', windowsTools:JSON.stringify(paths)});
+  const source = {terminal:'t7', pane:'p1'};
+  try {
+    assert.equal(await handleLink({link, source}), 'handled');
+    assert.deepEqual(desktop.calls.at(-1).args.argv,
+      [paths[0], home + '/mods/local-browser/preview.mjs', paths[3], paths[1], 't7', link.url, 'sbx', home, desktop.settings.toolDirs]);
+
+    await handleLink({link, source:{machine:'dev', terminal:'t7', pane:'dev/p1', tab:'dev/tab'}});
+    assert.equal(desktop.launches.at(-1).binary, paths[0]);
+    assert.equal(desktop.launches.at(-1).argv[1], paths[2]);
+
+    desktop.settings.windowsTools = 'invalid JSON';
+    const count = desktop.calls.length;
+    await handleLink({link, source});
+    assert.equal(desktop.calls.length, count);
+    assert.equal(desktop.notices.at(-1).title, 'Local Browser could not start');
+  } finally {
+    Object.assign(desktop.settings, original);
+  }
 });

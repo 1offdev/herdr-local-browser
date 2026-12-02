@@ -63,8 +63,6 @@ export async function findTarget(tty, started, signal) {
 
 export async function openDebugger(url, signal) {
   const socket = new WebSocket(url);
-  const pending = new Map();
-  let sequence = 0;
   const stop = () => socket.close();
   signal.addEventListener('abort', stop, {once: true});
   try {
@@ -78,24 +76,44 @@ export async function openDebugger(url, signal) {
     signal.removeEventListener('abort', stop);
     throw error;
   }
+  const debuggerSession = connectDebugger(data => {
+    if (socket.readyState !== WebSocket.OPEN) throw new Error('Preview closed');
+    socket.send(data);
+  });
+  debuggerSession.api.close = stop;
+  socket.addEventListener('message', e => debuggerSession.receive(JSON.parse(e.data)));
+  socket.addEventListener('close', () => {
+    signal.removeEventListener('abort', stop);
+    debuggerSession.disconnect();
+  });
+  return debuggerSession.api;
+}
+
+export function connectDebugger(write) {
+  const pending = new Map();
+  let sequence = 0;
+  let closed = false;
   const api = {
     event: () => {},
-    close: stop,
     send(method, params = {}) {
       return new Promise((resolve, reject) => {
-        if (socket.readyState !== WebSocket.OPEN) throw new Error('Preview closed');
+        if (closed) throw new Error('Preview closed');
         const id = ++sequence;
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(method + ' timed out'));
         }, 10000);
         pending.set(id, { resolve, reject, timer });
-        socket.send(JSON.stringify({id, method, params}));
+        try { write(JSON.stringify({id, method, params})); }
+        catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(error);
+        }
       });
     }
   };
-  socket.addEventListener('message', e => {
-    const msg = JSON.parse(e.data);
+  function receive(msg) {
     if (!msg.id) return api.event(msg.method, msg.params);
     const call = pending.get(msg.id);
     if (!call) return;
@@ -103,14 +121,14 @@ export async function openDebugger(url, signal) {
     pending.delete(msg.id);
     if (msg.error) call.reject(new Error(msg.error.message));
     else call.resolve(msg.result);
-  });
-  socket.addEventListener('close', () => {
-    signal.removeEventListener('abort', stop);
+  }
+  function disconnect() {
+    closed = true;
     for (const call of pending.values()) {
       clearTimeout(call.timer);
       call.reject(new Error('Preview closed'));
     }
     pending.clear();
-  });
-  return api;
+  }
+  return {api, receive, disconnect};
 }

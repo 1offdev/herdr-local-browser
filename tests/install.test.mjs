@@ -10,6 +10,42 @@ import { promisify } from 'node:util';
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
 
+test('uninstall removes Local Browser from every layout and keeps its files in a backup', async t => {
+  const app = await mkdtemp(join(tmpdir(), 'herdr uninstall-'));
+  t.after(() => rm(app, {recursive:true, force:true}));
+  const layouts = join(app, 'layouts');
+  const mod = join(app, 'mods', 'local-browser');
+  const otherMod = join(app, 'mods', 'other');
+  const data = join(app, 'data', 'local-browser');
+  await Promise.all([layouts, mod, otherMod, data].map(dir => mkdir(dir, {recursive:true})));
+  const installed = 'locally customized';
+  const unrelated = '{ "link_handlers": ["other"] }\n';
+  await Promise.all([
+    writeFile(join(layouts, 'personal.json'), JSON.stringify({theme:'amber', link_handlers:['local-browser', 'other', 'local-browser']})),
+    writeFile(join(layouts, 'second.json'), JSON.stringify({link_handlers:['local-browser']})),
+    writeFile(join(layouts, 'other.json'), unrelated),
+    writeFile(join(mod, 'link.js'), installed),
+    writeFile(join(data, 'profile'), 'keep browser data'),
+  ]);
+  const uninstall = () => execute(process.execPath, [join(root, 'install.mjs'), '--uninstall'], {
+    env:{...process.env, HERDR_APP_HOME:app}
+  });
+
+  const {stdout} = await uninstall();
+  assert.match(stdout, /2 layout\(s\)/);
+  assert.deepEqual(JSON.parse(await readFile(join(layouts, 'personal.json'), 'utf8')), {theme:'amber', link_handlers:['other']});
+  assert.deepEqual(JSON.parse(await readFile(join(layouts, 'second.json'), 'utf8')), {link_handlers:[]});
+  assert.equal(await readFile(join(layouts, 'other.json'), 'utf8'), unrelated);
+  await assert.rejects(access(mod), {code:'ENOENT'});
+  await access(otherMod);
+  assert.equal(await readFile(join(data, 'profile'), 'utf8'), 'keep browser data');
+  const backups = join(app, 'data', 'local-browser-backups');
+  const [backup] = await readdir(backups);
+  assert.equal(await readFile(join(backups, backup, 'local-browser', 'link.js'), 'utf8'), installed);
+  assert.match((await uninstall()).stdout, /already uninstalled/);
+  assert.deepEqual(await readdir(backups), [backup]);
+});
+
 test('a moved release is verified, gains a receipt, and upgrades while protecting local edits', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'herdr-install-test-'));
   t.after(() => rm(dir, {recursive:true, force:true}));
